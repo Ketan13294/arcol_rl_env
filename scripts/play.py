@@ -13,6 +13,7 @@ from mjlab.envs import ManagerBasedRlEnv
 from mjlab.rl import MjlabOnPolicyRunner, RslRlVecEnvWrapper
 from mjlab.tasks.registry import list_tasks, load_env_cfg, load_rl_cfg, load_runner_cls
 from mjlab.tasks.tracking.mdp import MotionCommandCfg
+from mjlab.utils.lab_api.math import quat_apply, yaw_quat
 from mjlab.utils.os import get_wandb_checkpoint_path
 from mjlab.utils.torch import configure_torch_backends
 from mjlab.utils.wrappers import VideoRecorder
@@ -209,6 +210,55 @@ class TelemetryPlots:
     return actions
 
 
+class HandForce:
+  """Wraps a policy and applies a constant force (viser GUI) to both hands of every env."""
+
+  def __init__(self, env: RslRlVecEnvWrapper, policy, server):
+    u = env.unwrapped
+    self.policy, self.robot = policy, u.scene["robot"]
+    self.body_ids, _ = self.robot.find_bodies(("left_wrist_yaw_link", "right_wrist_yaw_link"), preserve_order=True)
+    self.zero = torch.zeros(u.num_envs, len(self.body_ids), 3, device=u.device)
+    self.applied = False
+    self.f_w: torch.Tensor | None = None
+    # The viewer's per-frame draw hook; wrapping it (not a command term's) means only the
+    # global Debug Viz checkbox gates the arrows.
+    draw_env = u.update_visualizers
+    def draw(visualizer) -> None:
+      draw_env(visualizer)
+      self._draw(visualizer)
+    u.update_visualizers = draw
+    with server.gui.add_folder("Hand Force"):
+      self.enabled = server.gui.add_checkbox("Apply", initial_value=False)
+      # Per hand, as the weight of a held mass (F = m g); 10 kg ~ 98 N.
+      self.mass = server.gui.add_slider("Weight (kg)", min=0.0, max=10.0, step=0.1, initial_value=2.0)
+      # Heading frame (yaw only), so +x stays "in front of the robot" as it turns.
+      self.dir = [
+        server.gui.add_slider(f"Direction {a}", min=-1.0, max=1.0, step=0.05, initial_value=v)
+        for a, v in (("x", 0.0), ("y", 0.0), ("z", -1.0))
+      ]
+
+  def __call__(self, obs) -> torch.Tensor:
+    d = torch.tensor([s.value for s in self.dir], device=self.zero.device)
+    on = self.enabled.value and d.norm() > 1e-6 and self.mass.value > 0.0
+    if on:
+      f_h = (d / d.norm() * self.mass.value * 9.81).expand(self.zero.shape[0], 3)
+      f_w = quat_apply(yaw_quat(self.robot.data.root_link_quat_w), f_h)
+      self.robot.write_external_wrench_to_sim(f_w[:, None].expand_as(self.zero), self.zero, body_ids=self.body_ids)
+    elif self.applied:
+      self.robot.write_external_wrench_to_sim(self.zero, self.zero, body_ids=self.body_ids)
+    self.applied, self.f_w = on, f_w if on else None
+    return self.policy(obs)
+
+  def _draw(self, visualizer) -> None:
+    """Arrow from each hand, along the force, 5 mm per newton (~0.5 m at 10 kg)."""
+    if self.f_w is None:
+      return
+    pos = self.robot.data.body_link_pos_w[:, self.body_ids]
+    for i in visualizer.get_env_indices(pos.shape[0]):
+      for h in range(len(self.body_ids)):
+        visualizer.add_arrow(pos[i, h], pos[i, h] + self.f_w[i] * 0.005, color=(1.0, 0.2, 0.1, 0.9), width=0.02)
+
+
 def run_play(task_id: str, cfg: PlayConfig):
   configure_torch_backends()
 
@@ -348,11 +398,13 @@ def run_play(task_id: str, cfg: PlayConfig):
   elif resolved_viewer == "viser":
     server = None
     cm = env.unwrapped.command_manager
-    if cfg.plots and "twist" in cm.active_terms and getattr(cm.get_term("twist"), "num_arm_joints", 0) > 0:
+    if "twist" in cm.active_terms and getattr(cm.get_term("twist"), "num_arm_joints", 0) > 0:
       import viser
 
       server = viser.ViserServer(label="mjlab")
-      policy = TelemetryPlots(env, policy, server)
+      policy = HandForce(env, policy, server)
+      if cfg.plots:
+        policy = TelemetryPlots(env, policy, server)
     ViserPlayViewer(env, policy, viser_server=server).run()
   else:
     raise RuntimeError(f"Unsupported viewer backend: {resolved_viewer}")
