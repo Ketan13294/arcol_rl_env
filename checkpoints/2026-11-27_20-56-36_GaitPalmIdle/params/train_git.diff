@@ -1,0 +1,438 @@
+--- git commit ---
+0c5869d54ff172a849069f31c55a873d91fc8293
+
+
+--- git status ---
+On branch wbc-height-control-fixes
+Your branch is up to date with 'origin/wbc-height-control-fixes'.
+
+Changes not staged for commit:
+  (use "git add <file>..." to update what will be committed)
+  (use "git restore <file>..." to discard changes in working directory)
+	modified:   scripts/eval_wbc_arm.py
+	modified:   src/tasks/wbc_arm/config/g1/env_cfgs.py
+	modified:   src/tasks/wbc_arm/mdp/rewards.py
+	modified:   src/tasks/wbc_arm/supermimic/mirror.py
+	modified:   src/tasks/wbc_arm/velocity_env_cfg.py
+	modified:   start_train.sh
+
+no changes added to commit (use "git add" and/or "git commit -a") 
+
+
+--- git diff ---
+diff --git a/scripts/eval_wbc_arm.py b/scripts/eval_wbc_arm.py
+index a5673b2..295e3c0 100644
+--- a/scripts/eval_wbc_arm.py
++++ b/scripts/eval_wbc_arm.py
+@@ -7,6 +7,9 @@ Column groups:
+   *_active: steps where that command is non-zero (|cmd| > 0.1).
+   err_height_{low,mid,high}: height target < 0.60, 0.60-0.70, >= 0.70 m. Blank if never commanded.
+   Gait columns: walking commands only, except stand_air_frac.
++  *_asym: |left - right| / (left + right) of the per-foot means.
++  hand_*: palm motion in the torso frame; hand_dir_* split it into forward/lateral/vertical shares.
++  arm_move_cos: cosine between arm joint velocity and the remaining error to the arm target.
+ """
+ 
+ import csv
+@@ -17,11 +20,13 @@ from dataclasses import asdict, dataclass
+ from pathlib import Path
+ 
+ import torch
++import torch.nn.functional as F
+ import tyro
+ 
+ from mjlab.envs import ManagerBasedRlEnv
+ from mjlab.rl import RslRlVecEnvWrapper
+ from mjlab.tasks.registry import load_env_cfg, load_rl_cfg, load_runner_cls
++from mjlab.utils.lab_api.math import quat_apply, quat_apply_inverse, yaw_quat
+ 
+ TASK_BY_EXPERIMENT = {
+   "g1_wbc": "Unitree-G1-Flat-WBC-ARM",
+@@ -36,7 +41,14 @@ FIELDS = (
+   "arm_err_shoulder", "arm_err_elbow", "arm_err_wrist",
+   "step_freq_hz", "duty_factor", "double_support_frac", "flight_frac", "swing_time_s", "stance_time_s",
+   "swing_asym", "swing_height_m", "foot_slip_mps", "landing_force_n", "stand_air_frac",
++  "step_length_m", "step_width_m", "landing_vz_mps", "pelvis_support_dist_m",
++  "stance_asym", "step_len_asym", "swing_height_asym",
++  "torso_tilt_deg", "torso_tilt_walk_deg", "torso_rate_rps", "waist_dev_rad",
++  "hand_speed_idle_mps", "hand_speed_walk_mps", "hand_speed_cmd_mps",
++  "hand_dir_fwd", "hand_dir_lat", "hand_dir_vert", "arm_move_cos",
+ )
++ASYM = ("swing", "stance", "step_len", "swing_height")
++HAND_DIRS = ("fwd", "lat", "vert")
+ ACTIVE_CMD = 0.1
+ ARM_GROUPS = ("shoulder", "elbow", "wrist")
+ 
+@@ -64,6 +76,8 @@ class Args:
+   watch: bool = True
+   """Keep polling for new checkpoints; pass --no-watch for a single pass."""
+   poll_s: float = 60.0
++  only: tuple[int, ...] = ()
++  """Evaluate just these iterations; empty means all."""
+   num_envs: int = 64
+   steps: int = 1000
+   seed: int = 0
+@@ -111,6 +125,20 @@ def evaluate(env, runner, ckpt: Path, args: Args) -> dict:
+   peak, lift_z = torch.zeros_like(prev, dtype=torch.float), torch.zeros_like(prev, dtype=torch.float)
+   # Only time phases that lie entirely within a walking command.
+   seen_lift, seen_land = torch.zeros_like(prev), torch.zeros_like(prev)
++  site_ids = t.height_site_ids
++  lift_xy = robot.data.site_pos_w[:, site_ids, :2].clone()
++  prev_foot_vz = torch.zeros_like(peak)
++  torso = robot.body_names.index("torso_link")
++  waist_ids = [robot.joint_names.index(f"waist_{a}_joint") for a in ("yaw", "roll", "pitch")]
++  default_waist = robot.data.default_joint_pos[:, waist_ids]
++  palm_ids = [robot.site_names.index(f"{side}_palm") for side in ("left", "right")]
++  up = torch.tensor([0.0, 0.0, 1.0], device=args.device).expand(args.num_envs, 3)
++
++  def palms_b() -> torch.Tensor:
++    rel = robot.data.site_pos_w[:, palm_ids] - robot.data.body_link_pos_w[:, torso, None]
++    return quat_apply_inverse(robot.data.body_link_quat_w[:, torso, None].expand(-1, 2, -1), rel)
++
++  prev_palm = palms_b()
+   for _ in range(args.steps):
+     obs, _, dones, _ = env.step(policy(obs))
+     falls += int(dones.sum())
+@@ -153,8 +181,8 @@ def evaluate(env, runner, ckpt: Path, args: Args) -> dict:
+     walking = (cmd[:, :2].norm(dim=-1) + cmd[:, 2].abs() >= ACTIVE_CMD) & alive
+     walk_feet = walking[:, None]
+     in_contact = found.sum(-1)
+-    site_ids = t.height_site_ids
+     foot_z = robot.data.site_pos_w[:, site_ids, 2]
++    foot_xy = robot.data.site_pos_w[:, site_ids, :2]
+     land, lift = found & ~prev & alive[:, None], ~found & prev & alive[:, None]
+     swing_done, stance_done = land & walk_feet & seen_lift, lift & walk_feet & seen_land
+     m.add("step_freq_hz", (land & walk_feet)[walking] / dt)
+@@ -162,16 +190,51 @@ def evaluate(env, runner, ckpt: Path, args: Args) -> dict:
+     m.add("double_support_frac", in_contact[walking] == 2)
+     m.add("flight_frac", in_contact[walking] == 0)
+     m.add("swing_time_s", swing[swing_done] * dt)
+-    m.add("swing_left", swing[:, 0][swing_done[:, 0]] * dt)
+-    m.add("swing_right", swing[:, 1][swing_done[:, 1]] * dt)
+     m.add("stance_time_s", stance[stance_done] * dt)
+     m.add("swing_height_m", peak[swing_done])
+     m.add("foot_slip_mps", robot.data.site_lin_vel_w[:, site_ids, :2].norm(dim=-1)[found & walk_feet])
+     m.add("landing_force_n", feet.data.force.norm(dim=-1)[land & walk_feet])
+     m.add("stand_air_frac", in_contact[~walking & alive] < 2)
+ 
++    step_len = (foot_xy - lift_xy).norm(dim=-1)
++    m.add("step_length_m", step_len[swing_done])
++    for i, side in enumerate(("left", "right")):
++      m.add(f"swing_{side}", swing[:, i][swing_done[:, i]] * dt)
++      m.add(f"stance_{side}", stance[:, i][stance_done[:, i]] * dt)
++      m.add(f"step_len_{side}", step_len[:, i][swing_done[:, i]])
++      m.add(f"swing_height_{side}", peak[:, i][swing_done[:, i]])
++    gap = torch.cat([foot_xy[:, 0] - foot_xy[:, 1], torch.zeros_like(foot_xy[:, :1, 0])], dim=-1)
++    width = quat_apply_inverse(yaw_quat(robot.data.root_link_quat_w), gap)[:, 1].abs()
++    m.add("step_width_m", width[(land & walk_feet).any(-1)])
++    m.add("landing_vz_mps", -prev_foot_vz[land & walk_feet])
++    support = (foot_xy * found[..., None]).sum(1) / in_contact.clamp(min=1)[:, None]
++    m.add("pelvis_support_dist_m", (robot.data.root_link_pos_w[:, :2] - support).norm(dim=-1)[walking & (in_contact > 0)])
++
++    torso_q = robot.data.body_link_quat_w[:, torso]
++    tilt = torch.rad2deg(torch.acos(quat_apply(torso_q, up)[:, 2].clamp(-1.0, 1.0)))
++    m.add("torso_tilt_deg", tilt[alive])
++    m.add("torso_tilt_walk_deg", tilt[walking])
++    torso_w = quat_apply_inverse(torso_q, robot.data.body_link_ang_vel_w[:, torso])
++    m.add("torso_rate_rps", torso_w[:, :2].norm(dim=-1)[alive])
++    m.add("waist_dev_rad", (robot.data.joint_pos[:, waist_ids] - default_waist).abs()[alive])
++
++    palm = palms_b()
++    d_palm = palm - prev_palm
++    palm_speed = d_palm.norm(dim=-1) / dt
++    m.add("hand_speed_idle_mps", palm_speed[~walking & ~cmd_env & alive])
++    m.add("hand_speed_walk_mps", palm_speed[walking & ~cmd_env])
++    m.add("hand_speed_cmd_mps", palm_speed[cmd_env & alive])
++    for i, d in enumerate(HAND_DIRS):
++      m.add(f"hand_d{d}", d_palm[alive][..., i].abs())
++    qd, to_go = robot.data.joint_vel[:, ids], t.arm_q_target - robot.data.joint_pos[:, ids]
++    toward = cmd_env & alive & (to_go.norm(dim=-1) > 0.2) & (qd.norm(dim=-1) > 1e-3)
++    m.add("arm_move_cos", F.cosine_similarity(qd, to_go, dim=-1)[toward])
++    prev_palm = palm
++
+     swing[land], stance[lift], peak[land] = 0, 0, 0
+     lift_z[lift] = foot_z[lift]
++    lift_xy[lift] = foot_xy[lift]
++    prev_foot_vz = robot.data.site_lin_vel_w[:, site_ids, 2]
+     seen_lift |= lift
+     seen_land |= land
+     swing += ~found
+@@ -183,7 +246,9 @@ def evaluate(env, runner, ckpt: Path, args: Args) -> dict:
+ 
+   n = args.num_envs * args.steps
+   arm, fr = sums["arm"] / max(n_arm, 1), sums["frozen"] / max(n_arm, 1)
+-  left, right = m["swing_left"], m["swing_right"]
++  asym = {f"{k}_asym": abs(m[f"{k}_left"] - m[f"{k}_right"]) / (m[f"{k}_left"] + m[f"{k}_right"]) for k in ASYM}
++  hand_total = sum(m[f"hand_d{d}"] for d in HAND_DIRS)
++  hand_dir = {f"hand_dir_{d}": m[f"hand_d{d}"] / hand_total for d in HAND_DIRS}
+   return {
+     "iteration": ckpt_iter(ckpt),
+     "falls_per_env": falls / args.num_envs,
+@@ -196,8 +261,9 @@ def evaluate(env, runner, ckpt: Path, args: Args) -> dict:
+     "arm_closed_pct": 100.0 * (1.0 - arm / fr) if fr > 0 else 0.0,
+     "arm_pos_kernel": sums["k"] / max(n_cmd, 1),
+     "arm_pos_kernel_frozen": sums["kf"] / max(n_cmd, 1),
+-    **{k: m[k] for k in FIELDS[FIELDS.index("err_vx"):] if k != "swing_asym"},
+-    "swing_asym": abs(left - right) / (left + right),
++    **{k: m[k] for k in FIELDS[FIELDS.index("err_vx"):] if k not in asym and k not in hand_dir},
++    **asym,
++    **hand_dir,
+   }
+ 
+ 
+@@ -225,7 +291,7 @@ def main(args: Args) -> None:
+ 
+   env, runner = build(task, args)
+   while True:
+-    pending = sorted((p for p in run_dir.glob("model_*.pt") if ckpt_iter(p) not in done), key=ckpt_iter)
++    pending = sorted((p for p in run_dir.glob("model_*.pt") if ckpt_iter(p) not in done and (not args.only or ckpt_iter(p) in args.only)), key=ckpt_iter)
+     for ckpt in pending:
+       # Skip files still being written by the trainer.
+       if time.time() - ckpt.stat().st_mtime < 10:
+@@ -247,7 +313,15 @@ def main(args: Args) -> None:
+         f"yaw {row['err_yaw_active']:.3f} | vz {row['err_vz_active']:.3f} | h low/mid/high "
+         f"{row['err_height_low']:.3f}/{row['err_height_mid']:.3f}/{row['err_height_high']:.3f}\n"
+         f"       gait | {row['step_freq_hz']:.2f} Hz | duty {row['duty_factor']:.2f} | "
+-        f"swing {row['swing_time_s']:.2f} s, {row['swing_height_m']:.3f} m | slip {row['foot_slip_mps']:.3f} m/s",
++        f"swing {row['swing_time_s']:.2f} s, {row['swing_height_m']:.3f} m | slip {row['foot_slip_mps']:.3f} m/s | "
++        f"step {row['step_length_m']:.3f} x {row['step_width_m']:.3f} m | land vz {row['landing_vz_mps']:.2f} m/s | "
++        f"asym swing/stance/len/height {row['swing_asym']:.2f}/{row['stance_asym']:.2f}/"
++        f"{row['step_len_asym']:.2f}/{row['swing_height_asym']:.2f}\n"
++        f"       body | tilt {row['torso_tilt_deg']:.1f} deg (walk {row['torso_tilt_walk_deg']:.1f}) | "
++        f"rate {row['torso_rate_rps']:.2f} rad/s | waist {row['waist_dev_rad']:.3f} rad | "
++        f"hand idle/walk/cmd {row['hand_speed_idle_mps']:.3f}/{row['hand_speed_walk_mps']:.3f}/"
++        f"{row['hand_speed_cmd_mps']:.3f} m/s | dir f/l/v {row['hand_dir_fwd']:.2f}/{row['hand_dir_lat']:.2f}/"
++        f"{row['hand_dir_vert']:.2f} | toward {row['arm_move_cos']:.2f}",
+         flush=True,
+       )
+     if not args.watch:
+diff --git a/src/tasks/wbc_arm/config/g1/env_cfgs.py b/src/tasks/wbc_arm/config/g1/env_cfgs.py
+index efcccae..730491e 100644
+--- a/src/tasks/wbc_arm/config/g1/env_cfgs.py
++++ b/src/tasks/wbc_arm/config/g1/env_cfgs.py
+@@ -283,6 +283,9 @@ def unitree_g1_rough_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
+   cfg.rewards["body_ang_vel"].params["asset_cfg"].body_names = ("torso_link",)
+   # cfg.rewards["foot_swing_height"].params["asset_cfg"].site_names = site_names
+   cfg.rewards["foot_clearance"].params["asset_cfg"].site_names = site_names
++  cfg.rewards["palm_vel_torso"].params["asset_cfg"] = SceneEntityCfg(
++    "robot", body_names=("torso_link",), site_names=("left_palm", "right_palm")
++  )
+   cfg.rewards["foot_slip"].params["asset_cfg"].site_names = site_names
+   cfg.rewards["self_collisions"] = RewardTermCfg(
+     func=mdp.self_collision_cost,
+diff --git a/src/tasks/wbc_arm/mdp/rewards.py b/src/tasks/wbc_arm/mdp/rewards.py
+index 0ef58ba..24cbb8e 100644
+--- a/src/tasks/wbc_arm/mdp/rewards.py
++++ b/src/tasks/wbc_arm/mdp/rewards.py
+@@ -579,18 +579,36 @@ def track_arm_joint_vel(
+   return torch.exp(-error_sq / std**2)
+ 
+ 
+-def track_arm_joint_pos(
+-  env: ManagerBasedRlEnv,
+-  command_name: str,
+-  std: float,
+-) -> torch.Tensor:
+-  """Gaussian kernel on the mean squared arm joint position error to the arm target."""
+-  command_term = env.command_manager.get_term(command_name)
+-  if command_term.num_arm_joints == 0:
+-    return torch.zeros(env.num_envs, device=env.device)
+-  q = command_term.robot.data.joint_pos[:, command_term.arm_joint_ids]
+-  err_sq = torch.mean(torch.square(command_term.arm_q_target - q), dim=-1)
+-  return torch.exp(-err_sq / std**2)
++def arm_joint_weights(names: list[str], joint_weights: dict[str, float] | None, device) -> torch.Tensor:
++  """Per-joint weights (default 1), normalized to mean 1 so the kernel std keeps its meaning."""
++  w = torch.ones(len(names), device=device)
++  if joint_weights:
++    ids, _, values = resolve_matching_names_values(joint_weights, names)
++    w[ids] = torch.tensor(values, device=device)
++  return w / w.mean()
++
++
++class track_arm_joint_pos:
++  """Gaussian kernel on the weighted mean squared arm joint position error to the arm target."""
++
++  def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRlEnv):
++    names = env.command_manager.get_term(cfg.params["command_name"]).arm_joint_names
++    self.weights = arm_joint_weights(names, cfg.params.get("joint_weights"), env.device)
++
++  def __call__(
++    self,
++    env: ManagerBasedRlEnv,
++    command_name: str,
++    std: float,
++    joint_weights: dict[str, float] | None = None,
++  ) -> torch.Tensor:
++    del joint_weights  # Resolved in __init__.
++    command_term = env.command_manager.get_term(command_name)
++    if command_term.num_arm_joints == 0:
++      return torch.zeros(env.num_envs, device=env.device)
++    q = command_term.robot.data.joint_pos[:, command_term.arm_joint_ids]
++    err_sq = torch.mean(self.weights * torch.square(command_term.arm_q_target - q), dim=-1)
++    return torch.exp(-err_sq / std**2)
+ 
+ 
+ # Action-space terms index actions by actuator id; this assumes the joint position
+@@ -617,6 +635,17 @@ def arm_action_acc_penalty(
+   return torch.sum(torch.square(action_acc), dim=-1)
+ 
+ 
++def arm_side_mask(env: ManagerBasedRlEnv, command_name: str) -> torch.Tensor:
++  """[2, J] mask of arm joints per side; rows are left, right."""
++  names = env.command_manager.get_term(command_name).arm_joint_names
++  return torch.tensor([[n.startswith(side) for n in names] for side in ("left", "right")], device=env.device)
++
++
++def arm_joints_holding(env: ManagerBasedRlEnv, command_name: str, command_threshold: float) -> torch.Tensor:
++  """[B, J]: the joint's P-controlled arm velocity command is below command_threshold."""
++  return env.command_manager.get_term(command_name).arm_command.abs() < command_threshold
++
++
+ def arm_joint_vel_penalty(
+   env: ManagerBasedRlEnv,
+   command_name: str,
+@@ -625,10 +654,40 @@ def arm_joint_vel_penalty(
+   """Penalize arm joint velocities on joints whose commanded velocity is ~0 (holding)."""
+   command_term = env.command_manager.get_term(command_name)
+   qd = command_term.robot.data.joint_vel[:, command_term.arm_joint_ids]
+-  holding = torch.abs(command_term.arm_command) < command_threshold
++  holding = arm_joints_holding(env, command_name, command_threshold)
+   return torch.sum(torch.square(qd) * holding, dim=-1)
+ 
+ 
++class palm_vel_torso_penalty:
++  """Penalize palm speed relative to the torso on arms with no target (target = default pose)."""
++
++  def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRlEnv):
++    # Rows follow the palm site order: left, right.
++    self.side_mask = arm_side_mask(env, cfg.params["command_name"])
++
++  def __call__(
++    self,
++    env: ManagerBasedRlEnv,
++    command_name: str,
++    max_speed: float,
++    asset_cfg: SceneEntityCfg,
++  ) -> torch.Tensor:
++    asset: Entity = env.scene[asset_cfg.name]
++    torso = asset_cfg.body_ids[0]
++    r = asset.data.site_pos_w[:, asset_cfg.site_ids] - asset.data.body_link_pos_w[:, torso, None]
++    w = asset.data.body_link_ang_vel_w[:, torso, None].expand_as(r)
++    v_torso = asset.data.body_link_lin_vel_w[:, torso, None] + torch.cross(w, r, dim=-1)
++    # Speed is frame-invariant once the torso's own motion is removed. The clamp keeps
++    # the penalty bounded so it can never make falling early pay off.
++    speed = (asset.data.site_lin_vel_w[:, asset_cfg.site_ids] - v_torso).norm(dim=-1).clamp(max=max_speed)
++    # Gate on the sampled target, not on arm state: state gates were gamed by parking a
++    # joint just outside the holding band.
++    term = env.command_manager.get_term(command_name)
++    off = term.arm_q_target != term.default_arm_q
++    idle = ~(off[:, None] & self.side_mask).any(-1)
++    return torch.sum(speed.square() * idle, dim=-1)
++
++
+ def arm_joint_acc_penalty(
+   env: ManagerBasedRlEnv,
+   asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+diff --git a/src/tasks/wbc_arm/supermimic/mirror.py b/src/tasks/wbc_arm/supermimic/mirror.py
+index 3bd166a..418088f 100644
+--- a/src/tasks/wbc_arm/supermimic/mirror.py
++++ b/src/tasks/wbc_arm/supermimic/mirror.py
+@@ -71,6 +71,9 @@ class TaskMirror:
+       "track_arm_joint_vel", "track_arm_joint_pos",
+     )}
+     self.term_penalty = -self.w["is_terminated"] * self.dt
++    self.arm_pos_w = mdp.arm_joint_weights(
++      self.twist.arm_joint_names, terms["track_arm_joint_pos"].params.get("joint_weights"), self.device
++    )
+ 
+     self.obs_noise = torch.zeros(113, device=self.device)
+     self.obs_noise[0:3], self.obs_noise[3:6] = 0.2, 0.05
+@@ -194,7 +197,7 @@ class TaskMirror:
+     arm_vel = torch.exp(-torch.mean((qd_arm - arm_cmd) ** 2, -1) / std["track_arm_joint_vel"] ** 2)
+     q_arm = s_next[:, S_JPOS][:, self.arm_ids] + self.default_q[self.arm_ids]
+     arm_pos = torch.exp(
+-      -torch.mean((g[:, G_ARM_TARGET] - q_arm) ** 2, -1) / std["track_arm_joint_pos"] ** 2
++      -torch.mean(self.arm_pos_w * (g[:, G_ARM_TARGET] - q_arm) ** 2, -1) / std["track_arm_joint_pos"] ** 2
+     )
+     rate = torch.sum((a - a_prev) ** 2, -1)
+     total = (
+diff --git a/src/tasks/wbc_arm/velocity_env_cfg.py b/src/tasks/wbc_arm/velocity_env_cfg.py
+index c5d01d8..53b0028 100644
+--- a/src/tasks/wbc_arm/velocity_env_cfg.py
++++ b/src/tasks/wbc_arm/velocity_env_cfg.py
+@@ -337,9 +337,19 @@ def make_wbc_env_cfg() -> ManagerBasedRlEnvCfg:
+       weight=-1e-3,
+       params={"command_name": "twist", "command_threshold": 0.05},
+     ),
++    "palm_vel_torso": RewardTermCfg(
++      func=mdp.palm_vel_torso_penalty,
++      weight=-1.0,
++      params={
++        "command_name": "twist",
++        "max_speed": 1.0,
++        "asset_cfg": SceneEntityCfg("robot", body_names=(), site_names=()),  # Set per-robot.
++      },
++    ),
+     "body_orientation_l2": RewardTermCfg(
+       func=mdp.body_orientation_l2,
+-      weight=-1.0,
++      # Raised from -1.0: torso tilt grew 2.9 -> 7 deg once low height targets were held.
++      weight=-5.0,
+       params={"asset_cfg": SceneEntityCfg("robot", body_names=())},  # Set per-robot.
+     ),
+     "pose": RewardTermCfg(
+@@ -385,7 +395,7 @@ def make_wbc_env_cfg() -> ManagerBasedRlEnvCfg:
+     ),
+     "foot_clearance": RewardTermCfg(
+       func=mdp.feet_clearance,
+-      weight=-1.0,
++      weight=-5.0,
+       params={
+         "target_height": 0.12,
+         # "target_height": 0.10,
+diff --git a/start_train.sh b/start_train.sh
+index 1cab450..32dc441 100644
+--- a/start_train.sh
++++ b/start_train.sh
+@@ -59,11 +59,38 @@ NUM_ENVS=8192
+ #   --agent.save-interval=500 \
+ #   --agent.resume=True
+ # Wrist pitch/yaw action scale 0.075 -> 0.439; checkpoint carried over by scripts/rescale_action_ckpt.py.
++# taskset -c "$CPU_CORES" python scripts/train.py Unitree-G1-Flat-WBC-ARM-Split \
++#   --env.scene.num-envs=$NUM_ENVS \
++#   --agent.run_name=HeightPoseStd \
++#   --agent.load_run=2026-11-05_05-09-59_WristScaleCont \
++#   --agent.load_checkpoint=model_296500.pt \
++#   --agent.max-iterations=25000 \
++#   --agent.save-interval=500 \
++#   --agent.resume=True
++# Clearance -5, upright -5, arm-hold penalties (joint vel -0.1, palm vel -1.0), weighted arm tracking.
++# taskset -c "$CPU_CORES" python scripts/train.py Unitree-G1-Flat-WBC-ARM-Split \
++#   --env.scene.num-envs=$NUM_ENVS \
++#   --agent.run_name=GaitArmHold \
++#   --agent.load_run=2026-11-18_00-55-10_HeightPoseStd \
++#   --agent.load_checkpoint=model_321000.pt \
++#   --agent.max-iterations=25000 \
++#   --agent.save-interval=500 \
++#   --agent.resume=True
++# Arm-hold gate on the arm command (|cmd| < 0.3) for arm_joint_vel and palm_vel_torso.
++# taskset -c "$CPU_CORES" python scripts/train.py Unitree-G1-Flat-WBC-ARM-Split \
++#   --env.scene.num-envs=$NUM_ENVS \
++#   --agent.run_name=ArmHoldCmdGate \
++#   --agent.load_run=2026-11-18_00-55-10_HeightPoseStd \
++#   --agent.load_checkpoint=model_321000.pt \
++#   --agent.max-iterations=25000 \
++#   --agent.save-interval=500 \
++#   --agent.resume=True
++# HeightPoseStd arm rewards plus palm_vel_torso -1.0 on untargeted arms; foot_clearance -5, body_orientation_l2 -5.
+ taskset -c "$CPU_CORES" python scripts/train.py Unitree-G1-Flat-WBC-ARM-Split \
+   --env.scene.num-envs=$NUM_ENVS \
+-  --agent.run_name=HeightPoseStd \
+-  --agent.load_run=2026-11-05_05-09-59_WristScaleCont \
+-  --agent.load_checkpoint=model_296500.pt \
++  --agent.run_name=GaitPalmIdle \
++  --agent.load_run=2026-11-18_00-55-10_HeightPoseStd \
++  --agent.load_checkpoint=model_321000.pt \
+   --agent.max-iterations=25000 \
+   --agent.save-interval=500 \
+   --agent.resume=True
