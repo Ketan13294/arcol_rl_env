@@ -71,6 +71,9 @@ class TaskMirror:
       "track_arm_joint_vel", "track_arm_joint_pos",
     )}
     self.term_penalty = -self.w["is_terminated"] * self.dt
+    self.arm_pos_w = mdp.arm_joint_weights(
+      self.twist.arm_joint_names, terms["track_arm_joint_pos"].params.get("joint_weights"), self.device
+    )
 
     self.obs_noise = torch.zeros(113, device=self.device)
     self.obs_noise[0:3], self.obs_noise[3:6] = 0.2, 0.05
@@ -194,7 +197,7 @@ class TaskMirror:
     arm_vel = torch.exp(-torch.mean((qd_arm - arm_cmd) ** 2, -1) / std["track_arm_joint_vel"] ** 2)
     q_arm = s_next[:, S_JPOS][:, self.arm_ids] + self.default_q[self.arm_ids]
     arm_pos = torch.exp(
-      -torch.mean((g[:, G_ARM_TARGET] - q_arm) ** 2, -1) / std["track_arm_joint_pos"] ** 2
+      -torch.mean(self.arm_pos_w * (g[:, G_ARM_TARGET] - q_arm) ** 2, -1) / std["track_arm_joint_pos"] ** 2
     )
     rate = torch.sum((a - a_prev) ** 2, -1)
     total = (

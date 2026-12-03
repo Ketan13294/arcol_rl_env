@@ -579,18 +579,36 @@ def track_arm_joint_vel(
   return torch.exp(-error_sq / std**2)
 
 
-def track_arm_joint_pos(
-  env: ManagerBasedRlEnv,
-  command_name: str,
-  std: float,
-) -> torch.Tensor:
-  """Gaussian kernel on the mean squared arm joint position error to the arm target."""
-  command_term = env.command_manager.get_term(command_name)
-  if command_term.num_arm_joints == 0:
-    return torch.zeros(env.num_envs, device=env.device)
-  q = command_term.robot.data.joint_pos[:, command_term.arm_joint_ids]
-  err_sq = torch.mean(torch.square(command_term.arm_q_target - q), dim=-1)
-  return torch.exp(-err_sq / std**2)
+def arm_joint_weights(names: list[str], joint_weights: dict[str, float] | None, device) -> torch.Tensor:
+  """Per-joint weights (default 1), normalized to mean 1 so the kernel std keeps its meaning."""
+  w = torch.ones(len(names), device=device)
+  if joint_weights:
+    ids, _, values = resolve_matching_names_values(joint_weights, names)
+    w[ids] = torch.tensor(values, device=device)
+  return w / w.mean()
+
+
+class track_arm_joint_pos:
+  """Gaussian kernel on the weighted mean squared arm joint position error to the arm target."""
+
+  def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRlEnv):
+    names = env.command_manager.get_term(cfg.params["command_name"]).arm_joint_names
+    self.weights = arm_joint_weights(names, cfg.params.get("joint_weights"), env.device)
+
+  def __call__(
+    self,
+    env: ManagerBasedRlEnv,
+    command_name: str,
+    std: float,
+    joint_weights: dict[str, float] | None = None,
+  ) -> torch.Tensor:
+    del joint_weights  # Resolved in __init__.
+    command_term = env.command_manager.get_term(command_name)
+    if command_term.num_arm_joints == 0:
+      return torch.zeros(env.num_envs, device=env.device)
+    q = command_term.robot.data.joint_pos[:, command_term.arm_joint_ids]
+    err_sq = torch.mean(self.weights * torch.square(command_term.arm_q_target - q), dim=-1)
+    return torch.exp(-err_sq / std**2)
 
 
 # Action-space terms index actions by actuator id; this assumes the joint position
