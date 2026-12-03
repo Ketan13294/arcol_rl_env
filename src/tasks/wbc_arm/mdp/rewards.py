@@ -635,6 +635,17 @@ def arm_action_acc_penalty(
   return torch.sum(torch.square(action_acc), dim=-1)
 
 
+def arm_side_mask(env: ManagerBasedRlEnv, command_name: str) -> torch.Tensor:
+  """[2, J] mask of arm joints per side; rows are left, right."""
+  names = env.command_manager.get_term(command_name).arm_joint_names
+  return torch.tensor([[n.startswith(side) for n in names] for side in ("left", "right")], device=env.device)
+
+
+def arm_joints_holding(env: ManagerBasedRlEnv, command_name: str, command_threshold: float) -> torch.Tensor:
+  """[B, J]: the joint's P-controlled arm velocity command is below command_threshold."""
+  return env.command_manager.get_term(command_name).arm_command.abs() < command_threshold
+
+
 def arm_joint_vel_penalty(
   env: ManagerBasedRlEnv,
   command_name: str,
@@ -643,8 +654,38 @@ def arm_joint_vel_penalty(
   """Penalize arm joint velocities on joints whose commanded velocity is ~0 (holding)."""
   command_term = env.command_manager.get_term(command_name)
   qd = command_term.robot.data.joint_vel[:, command_term.arm_joint_ids]
-  holding = torch.abs(command_term.arm_command) < command_threshold
+  holding = arm_joints_holding(env, command_name, command_threshold)
   return torch.sum(torch.square(qd) * holding, dim=-1)
+
+
+class palm_vel_torso_penalty:
+  """Penalize palm speed relative to the torso on arms with no target (target = default pose)."""
+
+  def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRlEnv):
+    # Rows follow the palm site order: left, right.
+    self.side_mask = arm_side_mask(env, cfg.params["command_name"])
+
+  def __call__(
+    self,
+    env: ManagerBasedRlEnv,
+    command_name: str,
+    max_speed: float,
+    asset_cfg: SceneEntityCfg,
+  ) -> torch.Tensor:
+    asset: Entity = env.scene[asset_cfg.name]
+    torso = asset_cfg.body_ids[0]
+    r = asset.data.site_pos_w[:, asset_cfg.site_ids] - asset.data.body_link_pos_w[:, torso, None]
+    w = asset.data.body_link_ang_vel_w[:, torso, None].expand_as(r)
+    v_torso = asset.data.body_link_lin_vel_w[:, torso, None] + torch.cross(w, r, dim=-1)
+    # Speed is frame-invariant once the torso's own motion is removed. The clamp keeps
+    # the penalty bounded so it can never make falling early pay off.
+    speed = (asset.data.site_lin_vel_w[:, asset_cfg.site_ids] - v_torso).norm(dim=-1).clamp(max=max_speed)
+    # Gate on the sampled target, not on arm state: state gates were gamed by parking a
+    # joint just outside the holding band.
+    term = env.command_manager.get_term(command_name)
+    off = term.arm_q_target != term.default_arm_q
+    idle = ~(off[:, None] & self.side_mask).any(-1)
+    return torch.sum(speed.square() * idle, dim=-1)
 
 
 def arm_joint_acc_penalty(

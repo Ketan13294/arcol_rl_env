@@ -59,11 +59,38 @@ NUM_ENVS=8192
 #   --agent.save-interval=500 \
 #   --agent.resume=True
 # Wrist pitch/yaw action scale 0.075 -> 0.439; checkpoint carried over by scripts/rescale_action_ckpt.py.
+# taskset -c "$CPU_CORES" python scripts/train.py Unitree-G1-Flat-WBC-ARM-Split \
+#   --env.scene.num-envs=$NUM_ENVS \
+#   --agent.run_name=HeightPoseStd \
+#   --agent.load_run=2026-11-05_05-09-59_WristScaleCont \
+#   --agent.load_checkpoint=model_296500.pt \
+#   --agent.max-iterations=25000 \
+#   --agent.save-interval=500 \
+#   --agent.resume=True
+# Clearance -5, upright -5, arm-hold penalties (joint vel -0.1, palm vel -1.0), weighted arm tracking.
+# taskset -c "$CPU_CORES" python scripts/train.py Unitree-G1-Flat-WBC-ARM-Split \
+#   --env.scene.num-envs=$NUM_ENVS \
+#   --agent.run_name=GaitArmHold \
+#   --agent.load_run=2026-11-18_00-55-10_HeightPoseStd \
+#   --agent.load_checkpoint=model_321000.pt \
+#   --agent.max-iterations=25000 \
+#   --agent.save-interval=500 \
+#   --agent.resume=True
+# Arm-hold gate on the arm command (|cmd| < 0.3) for arm_joint_vel and palm_vel_torso.
+# taskset -c "$CPU_CORES" python scripts/train.py Unitree-G1-Flat-WBC-ARM-Split \
+#   --env.scene.num-envs=$NUM_ENVS \
+#   --agent.run_name=ArmHoldCmdGate \
+#   --agent.load_run=2026-11-18_00-55-10_HeightPoseStd \
+#   --agent.load_checkpoint=model_321000.pt \
+#   --agent.max-iterations=25000 \
+#   --agent.save-interval=500 \
+#   --agent.resume=True
+# HeightPoseStd arm rewards plus palm_vel_torso -1.0 on untargeted arms; foot_clearance -5, body_orientation_l2 -5.
 taskset -c "$CPU_CORES" python scripts/train.py Unitree-G1-Flat-WBC-ARM-Split \
   --env.scene.num-envs=$NUM_ENVS \
-  --agent.run_name=HeightPoseStd \
-  --agent.load_run=2026-11-05_05-09-59_WristScaleCont \
-  --agent.load_checkpoint=model_296500.pt \
+  --agent.run_name=GaitPalmIdle \
+  --agent.load_run=2026-11-18_00-55-10_HeightPoseStd \
+  --agent.load_checkpoint=model_321000.pt \
   --agent.max-iterations=25000 \
   --agent.save-interval=500 \
   --agent.resume=True

@@ -299,6 +299,9 @@ def unitree_g1_rough_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
   cfg.rewards["body_ang_vel"].params["asset_cfg"].body_names = ("torso_link",)
   # cfg.rewards["foot_swing_height"].params["asset_cfg"].site_names = site_names
   cfg.rewards["foot_clearance"].params["asset_cfg"].site_names = site_names
+  cfg.rewards["palm_vel_torso"].params["asset_cfg"] = SceneEntityCfg(
+    "robot", body_names=("torso_link",), site_names=("left_palm", "right_palm")
+  )
   cfg.rewards["foot_slip"].params["asset_cfg"].site_names = site_names
   cfg.rewards["self_collisions"] = RewardTermCfg(
     func=mdp.self_collision_cost,

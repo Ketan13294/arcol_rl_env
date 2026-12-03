@@ -337,9 +337,19 @@ def make_wbc_env_cfg() -> ManagerBasedRlEnvCfg:
       weight=-1e-3,
       params={"command_name": "twist", "command_threshold": 0.05},
     ),
+    "palm_vel_torso": RewardTermCfg(
+      func=mdp.palm_vel_torso_penalty,
+      weight=-1.0,
+      params={
+        "command_name": "twist",
+        "max_speed": 1.0,
+        "asset_cfg": SceneEntityCfg("robot", body_names=(), site_names=()),  # Set per-robot.
+      },
+    ),
     "body_orientation_l2": RewardTermCfg(
       func=mdp.body_orientation_l2,
-      weight=-1.0,
+      # Raised from -1.0: torso tilt grew 2.9 -> 7 deg once low height targets were held.
+      weight=-5.0,
       params={"asset_cfg": SceneEntityCfg("robot", body_names=())},  # Set per-robot.
     ),
     "pose": RewardTermCfg(
@@ -385,7 +395,7 @@ def make_wbc_env_cfg() -> ManagerBasedRlEnvCfg:
     ),
     "foot_clearance": RewardTermCfg(
       func=mdp.feet_clearance,
-      weight=-1.0,
+      weight=-5.0,
       params={
         "target_height": 0.12,
         # "target_height": 0.10,
